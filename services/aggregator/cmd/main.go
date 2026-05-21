@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -139,11 +140,15 @@ func main() {
 }
 
 func resolveQueueURL(ctx context.Context, client *sqs.Client, queueName string) (string, error) {
-	output, err := client.GetQueueUrl(ctx, &sqs.GetQueueUrlInput{
-		QueueName: &queueName,
-	})
-	if err != nil {
-		return "", err
+	for i := 0; i < 30; i++ {
+		output, err := client.GetQueueUrl(ctx, &sqs.GetQueueUrlInput{
+			QueueName: &queueName,
+		})
+		if err == nil {
+			return *output.QueueUrl, nil
+		}
+		slog.Warn("queue not ready, retrying...", "queue", queueName, "attempt", i+1, "error", err)
+		time.Sleep(2 * time.Second)
 	}
-	return *output.QueueUrl, nil
+	return "", fmt.Errorf("queue %s not available after retries", queueName)
 }
