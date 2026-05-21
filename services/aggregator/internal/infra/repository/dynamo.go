@@ -96,16 +96,18 @@ func (r *SummaryRepository) Update(ctx context.Context, event *domain.ProcessedE
 	exprValues := map[string]dbtypes.AttributeValue{
 		":one": &dbtypes.AttributeValueMemberN{Value: "1"},
 		":ts":  &dbtypes.AttributeValueMemberS{Value: event.Timestamp},
-		":val": &dbtypes.AttributeValueMemberN{Value: fmt.Sprintf("%g", event.Value)},
 	}
 
 	switch domain.MetricType(event.MetricType) {
 	case domain.MetricCommits:
 		updateExpr += ", total_commits :val"
+		exprValues[":val"] = &dbtypes.AttributeValueMemberN{Value: fmt.Sprintf("%g", event.Value)}
 	case domain.MetricPullRequests:
 		updateExpr += ", total_pull_requests :val"
+		exprValues[":val"] = &dbtypes.AttributeValueMemberN{Value: fmt.Sprintf("%g", event.Value)}
 	case domain.MetricReviewTimeMinutes:
 		updateExpr += ", total_review_time_minutes :val, review_time_count :one"
+		exprValues[":val"] = &dbtypes.AttributeValueMemberN{Value: fmt.Sprintf("%g", event.Value)}
 	}
 
 	updateExpr += " SET last_activity = :ts"
@@ -118,6 +120,84 @@ func (r *SummaryRepository) Update(ctx context.Context, event *domain.ProcessedE
 	})
 	if err != nil {
 		return fmt.Errorf("update summary: %w", err)
+	}
+
+	return nil
+}
+
+type TransactionalRepository struct {
+	client       *dynamodb.Client
+	eventsTable  string
+	summaryTable string
+	logger       *slog.Logger
+}
+
+func NewTransactionalRepository(client *dynamodb.Client, eventsTable, summaryTable string, logger *slog.Logger) *TransactionalRepository {
+	return &TransactionalRepository{
+		client:       client,
+		eventsTable:  eventsTable,
+		summaryTable: summaryTable,
+		logger:       logger,
+	}
+}
+
+func (r *TransactionalRepository) SaveEventAndUpdateSummary(ctx context.Context, event *domain.ProcessedEvent) error {
+	item, err := attributevalue.MarshalMap(event)
+	if err != nil {
+		return fmt.Errorf("marshal event: %w", err)
+	}
+
+	updateExpr := "ADD events_processed :one"
+	exprValues := map[string]dbtypes.AttributeValue{
+		":one": &dbtypes.AttributeValueMemberN{Value: "1"},
+		":ts":  &dbtypes.AttributeValueMemberS{Value: event.Timestamp},
+	}
+
+	switch domain.MetricType(event.MetricType) {
+	case domain.MetricCommits:
+		updateExpr += ", total_commits :val"
+		exprValues[":val"] = &dbtypes.AttributeValueMemberN{Value: fmt.Sprintf("%g", event.Value)}
+	case domain.MetricPullRequests:
+		updateExpr += ", total_pull_requests :val"
+		exprValues[":val"] = &dbtypes.AttributeValueMemberN{Value: fmt.Sprintf("%g", event.Value)}
+	case domain.MetricReviewTimeMinutes:
+		updateExpr += ", total_review_time_minutes :val, review_time_count :one"
+		exprValues[":val"] = &dbtypes.AttributeValueMemberN{Value: fmt.Sprintf("%g", event.Value)}
+	}
+
+	updateExpr += " SET last_activity = :ts"
+
+	_, err = r.client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
+		TransactItems: []dbtypes.TransactWriteItem{
+			{
+				Put: &dbtypes.Put{
+					TableName:           aws.String(r.eventsTable),
+					Item:                item,
+					ConditionExpression: aws.String("attribute_not_exists(event_id)"),
+				},
+			},
+			{
+				Update: &dbtypes.Update{
+					TableName: aws.String(r.summaryTable),
+					Key: map[string]dbtypes.AttributeValue{
+						"developer_id": &dbtypes.AttributeValueMemberS{Value: event.DeveloperID},
+					},
+					UpdateExpression:          aws.String(updateExpr),
+					ExpressionAttributeValues: exprValues,
+				},
+			},
+		},
+	})
+	if err != nil {
+		var txErr *dbtypes.TransactionCanceledException
+		if errors.As(err, &txErr) {
+			for _, reason := range txErr.CancellationReasons {
+				if reason.Code != nil && *reason.Code == "ConditionalCheckFailed" {
+					return domain.ErrDuplicateEvent
+				}
+			}
+		}
+		return fmt.Errorf("transact write: %w", err)
 	}
 
 	return nil

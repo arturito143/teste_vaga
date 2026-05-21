@@ -68,8 +68,10 @@ func main() {
 	pool.Start()
 
 	consumerCtx, consumerCancel := context.WithCancel(ctx)
+	consumerDone := make(chan struct{})
 
 	go func() {
+		defer close(consumerDone)
 		for {
 			select {
 			case <-consumerCtx.Done():
@@ -121,6 +123,7 @@ func main() {
 
 	logger.Info("received shutdown signal, stopping consumer...")
 	consumerCancel()
+	<-consumerDone
 
 	logger.Info("draining worker pool...")
 	pool.Stop()

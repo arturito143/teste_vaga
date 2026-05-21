@@ -9,25 +9,29 @@ import (
 )
 
 type EventRepository interface {
-	Save(ctx context.Context, event *domain.ProcessedEvent) error
 	GetByDeveloper(ctx context.Context, developerID string) ([]domain.ProcessedEvent, error)
 }
 
 type SummaryRepository interface {
-	Update(ctx context.Context, event *domain.ProcessedEvent) error
 	Get(ctx context.Context, developerID string) (*domain.DeveloperSummary, error)
+}
+
+type TransactionalRepository interface {
+	SaveEventAndUpdateSummary(ctx context.Context, event *domain.ProcessedEvent) error
 }
 
 type Aggregator struct {
 	eventRepo   EventRepository
 	summaryRepo SummaryRepository
+	txRepo      TransactionalRepository
 	logger      *slog.Logger
 }
 
-func NewAggregator(eventRepo EventRepository, summaryRepo SummaryRepository, logger *slog.Logger) *Aggregator {
+func NewAggregator(eventRepo EventRepository, summaryRepo SummaryRepository, txRepo TransactionalRepository, logger *slog.Logger) *Aggregator {
 	return &Aggregator{
 		eventRepo:   eventRepo,
 		summaryRepo: summaryRepo,
+		txRepo:      txRepo,
 		logger:      logger,
 	}
 }
@@ -35,18 +39,13 @@ func NewAggregator(eventRepo EventRepository, summaryRepo SummaryRepository, log
 func (a *Aggregator) Process(ctx context.Context, event *domain.ProcessedEvent) error {
 	logger := a.logger.With("event_id", event.EventID, "developer_id", event.DeveloperID)
 
-	err := a.eventRepo.Save(ctx, event)
+	err := a.txRepo.SaveEventAndUpdateSummary(ctx, event)
 	if err != nil {
 		if errors.Is(err, domain.ErrDuplicateEvent) {
 			logger.Info("duplicate event, skipping")
 			return nil
 		}
-		logger.Error("failed to save event", "error", err)
-		return err
-	}
-
-	if err := a.summaryRepo.Update(ctx, event); err != nil {
-		logger.Error("failed to update summary", "error", err)
+		logger.Error("failed to save event and update summary", "error", err)
 		return err
 	}
 

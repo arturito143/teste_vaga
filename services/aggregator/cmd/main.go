@@ -60,7 +60,8 @@ func main() {
 	consumer := queue.NewConsumer(sqsClient, queueURL, logger)
 	eventRepo := repository.NewEventRepository(dbClient, cfg.EventsTable, logger)
 	summaryRepo := repository.NewSummaryRepository(dbClient, cfg.DeveloperSummaryTable, logger)
-	aggregator := usecase.NewAggregator(eventRepo, summaryRepo, logger)
+	txRepo := repository.NewTransactionalRepository(dbClient, cfg.EventsTable, cfg.DeveloperSummaryTable, logger)
+	aggregator := usecase.NewAggregator(eventRepo, summaryRepo, txRepo, logger)
 
 	handler := api.NewHandler(aggregator, sqsClient, dbClient, logger)
 	srv := &http.Server{

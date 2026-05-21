@@ -17,14 +17,6 @@ func newMockEventRepo() *mockEventRepo {
 	return &mockEventRepo{events: make(map[string]*domain.ProcessedEvent)}
 }
 
-func (m *mockEventRepo) Save(_ context.Context, event *domain.ProcessedEvent) error {
-	if _, exists := m.events[event.EventID]; exists {
-		return domain.ErrDuplicateEvent
-	}
-	m.events[event.EventID] = event
-	return nil
-}
-
 func (m *mockEventRepo) GetByDeveloper(_ context.Context, developerID string) ([]domain.ProcessedEvent, error) {
 	var result []domain.ProcessedEvent
 	for _, e := range m.events {
@@ -43,7 +35,32 @@ func newMockSummaryRepo() *mockSummaryRepo {
 	return &mockSummaryRepo{summaries: make(map[string]*domain.DeveloperSummary)}
 }
 
-func (m *mockSummaryRepo) Update(_ context.Context, event *domain.ProcessedEvent) error {
+func (m *mockSummaryRepo) Get(_ context.Context, developerID string) (*domain.DeveloperSummary, error) {
+	s, ok := m.summaries[developerID]
+	if !ok {
+		return nil, nil
+	}
+	return s, nil
+}
+
+type mockTxRepo struct {
+	events    map[string]*domain.ProcessedEvent
+	summaries map[string]*domain.DeveloperSummary
+}
+
+func newMockTxRepo(summaries map[string]*domain.DeveloperSummary) *mockTxRepo {
+	return &mockTxRepo{
+		events:    make(map[string]*domain.ProcessedEvent),
+		summaries: summaries,
+	}
+}
+
+func (m *mockTxRepo) SaveEventAndUpdateSummary(_ context.Context, event *domain.ProcessedEvent) error {
+	if _, exists := m.events[event.EventID]; exists {
+		return domain.ErrDuplicateEvent
+	}
+	m.events[event.EventID] = event
+
 	s, ok := m.summaries[event.DeveloperID]
 	if !ok {
 		s = &domain.DeveloperSummary{DeveloperID: event.DeveloperID}
@@ -66,22 +83,16 @@ func (m *mockSummaryRepo) Update(_ context.Context, event *domain.ProcessedEvent
 	return nil
 }
 
-func (m *mockSummaryRepo) Get(_ context.Context, developerID string) (*domain.DeveloperSummary, error) {
-	s, ok := m.summaries[developerID]
-	if !ok {
-		return nil, nil
-	}
-	return s, nil
-}
-
 func testLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
 }
 
 func TestAggregator_ProcessNewEvent(t *testing.T) {
+	summaries := make(map[string]*domain.DeveloperSummary)
 	eventRepo := newMockEventRepo()
-	summaryRepo := newMockSummaryRepo()
-	agg := NewAggregator(eventRepo, summaryRepo, testLogger())
+	summaryRepo := &mockSummaryRepo{summaries: summaries}
+	txRepo := newMockTxRepo(summaries)
+	agg := NewAggregator(eventRepo, summaryRepo, txRepo, testLogger())
 
 	event := &domain.ProcessedEvent{
 		EventID:     "event-1",
@@ -96,11 +107,11 @@ func TestAggregator_ProcessNewEvent(t *testing.T) {
 		t.Fatalf("expected no error, got %v", err)
 	}
 
-	if len(eventRepo.events) != 1 {
-		t.Errorf("expected 1 event saved, got %d", len(eventRepo.events))
+	if len(txRepo.events) != 1 {
+		t.Errorf("expected 1 event saved, got %d", len(txRepo.events))
 	}
 
-	summary := summaryRepo.summaries["dev-001"]
+	summary := summaries["dev-001"]
 	if summary == nil {
 		t.Fatal("expected summary to exist")
 	}
@@ -113,9 +124,11 @@ func TestAggregator_ProcessNewEvent(t *testing.T) {
 }
 
 func TestAggregator_DuplicateEvent(t *testing.T) {
+	summaries := make(map[string]*domain.DeveloperSummary)
 	eventRepo := newMockEventRepo()
-	summaryRepo := newMockSummaryRepo()
-	agg := NewAggregator(eventRepo, summaryRepo, testLogger())
+	summaryRepo := &mockSummaryRepo{summaries: summaries}
+	txRepo := newMockTxRepo(summaries)
+	agg := NewAggregator(eventRepo, summaryRepo, txRepo, testLogger())
 
 	event := &domain.ProcessedEvent{
 		EventID:     "event-1",
@@ -133,7 +146,7 @@ func TestAggregator_DuplicateEvent(t *testing.T) {
 		t.Fatalf("duplicate process should not error, got %v", err)
 	}
 
-	summary := summaryRepo.summaries["dev-001"]
+	summary := summaries["dev-001"]
 	if summary.TotalCommits != 5 {
 		t.Errorf("expected total_commits 5 (not doubled), got %d", summary.TotalCommits)
 	}
@@ -143,9 +156,11 @@ func TestAggregator_DuplicateEvent(t *testing.T) {
 }
 
 func TestAggregator_MultipleMetricTypes(t *testing.T) {
+	summaries := make(map[string]*domain.DeveloperSummary)
 	eventRepo := newMockEventRepo()
-	summaryRepo := newMockSummaryRepo()
-	agg := NewAggregator(eventRepo, summaryRepo, testLogger())
+	summaryRepo := &mockSummaryRepo{summaries: summaries}
+	txRepo := newMockTxRepo(summaries)
+	agg := NewAggregator(eventRepo, summaryRepo, txRepo, testLogger())
 
 	events := []*domain.ProcessedEvent{
 		{EventID: "e1", DeveloperID: "dev-001", MetricType: "commits", Value: 10, Timestamp: "2025-04-01T10:00:00Z"},
@@ -180,20 +195,15 @@ func TestAggregator_MultipleMetricTypes(t *testing.T) {
 }
 
 func TestAggregator_GetEvents(t *testing.T) {
+	summaries := make(map[string]*domain.DeveloperSummary)
 	eventRepo := newMockEventRepo()
-	summaryRepo := newMockSummaryRepo()
-	agg := NewAggregator(eventRepo, summaryRepo, testLogger())
+	summaryRepo := &mockSummaryRepo{summaries: summaries}
+	txRepo := newMockTxRepo(summaries)
+	agg := NewAggregator(eventRepo, summaryRepo, txRepo, testLogger())
 
-	events := []*domain.ProcessedEvent{
-		{EventID: "e1", DeveloperID: "dev-001", MetricType: "commits", Value: 5, Timestamp: "2025-04-01T10:00:00Z"},
-		{EventID: "e2", DeveloperID: "dev-002", MetricType: "commits", Value: 3, Timestamp: "2025-04-01T10:00:00Z"},
-	}
-
-	for _, e := range events {
-		if err := agg.Process(context.Background(), e); err != nil {
-			t.Fatalf("process: %v", err)
-		}
-	}
+	// Add events to eventRepo for GetEvents queries
+	eventRepo.events["e1"] = &domain.ProcessedEvent{EventID: "e1", DeveloperID: "dev-001", MetricType: "commits", Value: 5, Timestamp: "2025-04-01T10:00:00Z"}
+	eventRepo.events["e2"] = &domain.ProcessedEvent{EventID: "e2", DeveloperID: "dev-002", MetricType: "commits", Value: 3, Timestamp: "2025-04-01T10:00:00Z"}
 
 	dev1Events, err := agg.GetEvents(context.Background(), "dev-001")
 	if err != nil {
